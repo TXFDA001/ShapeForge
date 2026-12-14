@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Local exports, builds and release staging
+output/
+build/
+dist/
+*.spec
+
+# Workspace-only files and sample images
+.freebuff/
+.cloud-attachments/
+Create_white_Arwing_logo_20e87d91_2K.png
+Game_Boy_Advance_logo.svg.webp
