@@ -84,7 +84,7 @@ Exit code 0 means the shape was written. Exit code 2 means nothing was traced fo
 
 ## Verify the shape writer
 
-With Photoshop 2023 installed in its default folder:
+With Photoshop installed in its default folder:
 
 ```bat
 python tools/verify_csh.py
