@@ -403,12 +403,24 @@ def _flatten_chain(
     total = len(points)
     # A knot without handles is only a corner worth keeping if the outline
     # actually turns there; potrace also drops the handles on gentle bends.
+    # potrace also rounds many raster corners off with handles a fraction of
+    # a pixel long (or a tiny chamfer), so give knots with negligible handles
+    # next to their neighbouring runs the same chance to count as a corner.
     sharp: list[int] = []
     window = 3
     for i in range(count):
-        if not _handle_free(chain[i]):
-            continue
-        anchor = chain[i][0]
+        knot = chain[i]
+        anchor = knot[0]
+        if not _handle_free(knot):
+            prev_anchor = chain[(i - 1) % count][0]
+            next_anchor = chain[(i + 1) % count][0]
+            back_len = math.hypot(knot[1][0] - anchor[0], knot[1][1] - anchor[1])
+            forward_len = math.hypot(knot[2][0] - anchor[0], knot[2][1] - anchor[1])
+            span_in = math.hypot(anchor[0] - prev_anchor[0], anchor[1] - prev_anchor[1])
+            span_out = math.hypot(next_anchor[0] - anchor[0], next_anchor[1] - anchor[1])
+            slack = 0.25 * min(span_in, span_out)
+            if slack <= 0.0 or max(back_len, forward_len) > slack:
+                continue
         start = min(starts[i], last)
         low, high = max(0, start - 3), min(last, start + 3)
         index = min(
@@ -549,6 +561,31 @@ def _fit_span(seq, first: int, last: int, t_in, t_out, tolerance: float, depth: 
     _fit_span(seq, split, last, middle, t_out, tolerance, depth + 1, out)
 
 
+def _leave_direction(seq, start: int, end: int, reach: float = 3.0) -> tuple[float, float]:
+    """Direction leaving ``seq[start]`` along the outline.
+
+    A corner that potrace rounded off bends over the first sample or two, so
+    the very next sample can point into the rounding rather than along the run
+    that follows it. Walk a few pixels along the outline before taking the
+    direction, so a fit starting at the corner leaves along the real edge.
+    """
+    base = seq[start]
+    previous = base
+    travelled = 0.0
+    step = 1 if end > start else -1
+    index = start
+    while index != end:
+        index += step
+        travelled += math.hypot(seq[index][0] - previous[0], seq[index][1] - previous[1])
+        previous = seq[index]
+        if travelled >= reach:
+            break
+    direction = _direction(base, previous)
+    if direction == (0.0, 0.0) and index != start:
+        direction = _direction(base, seq[start + step])
+    return direction
+
+
 def _reduce_chain(points, corners, tolerance: float, sharp_corners: bool = True) -> list[list] | None:
     """Refit the sampled outline as a handful of smooth cubics."""
     count = len(points)
@@ -567,8 +604,8 @@ def _reduce_chain(points, corners, tolerance: float, sharp_corners: bool = True)
         last = stops[k + 1] if k + 1 < len(stops) else count
         if last <= first:
             continue
-        t_in = _direction(seq[first], seq[first + 1])
-        t_out = _direction(seq[last], seq[last - 1])
+        t_in = _leave_direction(seq, first, last)
+        t_out = _leave_direction(seq, last, first)
         if t_in == (0.0, 0.0):
             t_in = _direction(seq[first], seq[last])
         if t_out == (0.0, 0.0):
@@ -580,25 +617,63 @@ def _reduce_chain(points, corners, tolerance: float, sharp_corners: bool = True)
         start, end = first % count, last % count
         knots.setdefault(start, [seq[start], seq[start], seq[start]])[2] = forward
         knots.setdefault(end, [seq[end], seq[end], seq[end]])[1] = back
-    if sharp_corners:
+    if sharp_corners and corner_set:
         # Photoshop bevels a corner whose knot still carries handles, so give
-        # the real corners none; the fit keeps the shape either way.
+        # the real corners none where the neighbouring runs can spare them.
+        # Runs with real curvature keep their handle, and the knot stays a
+        # corner because the two sides still have different tangents.
+        #
+        # A handle may only be dropped when the segment on that side is a
+        # straight line. A cubic whose control point sits on the anchor but
+        # whose other control point is off the chord has no usable tangent at
+        # the corner, and Photoshop's stroke join then leaves a gap there.
+        order = sorted(knots)
+        position = {key: i for i, key in enumerate(order)}
         for index in corner_set:
-            if index in knots:
-                knots[index][1] = knots[index][0]
-                knots[index][2] = knots[index][0]
+            if index not in knots or _handle_free(knots[index]):
+                continue
+            knot = knots[index]
+            at = position[index]
+            before = order[(at - 1) % len(order)]
+            after = order[(at + 1) % len(order)]
+            saved = (knot[1], knot[2])
+            if not _on_chord(knots[before][0], knots[before][2], knot[0]):
+                knot[1] = saved[0]
+            else:
+                knot[1] = knot[0]
+            if not _on_chord(knot[0], knots[after][1], knots[after][0]):
+                knot[2] = saved[1]
+            else:
+                knot[2] = knot[0]
+            triple = [knots[before], knot, knots[after]]
+            run = _between(seq, before, index, count) + _between(seq, index, after, count)[1:]
+            if _corner_deviation(triple, run) > tolerance:
+                knot[1], knot[2] = saved
     if len(knots) < 3:
         return None
     return [knots[index] for index in sorted(knots)]
 
 
-def _outline_deviation(chain: list[list], points) -> float:
-    """Farthest the reduced chain strays from the outline it came from."""
+def _outline_arrays(points):
+    """Polyline arrays used to measure distance to the flattened outline."""
     outline = np.asarray(points, dtype=float)
     starts = outline
     ends = np.roll(outline, -1, axis=0)
     spans = ends - starts
     lengths = np.maximum((spans * spans).sum(axis=1), 1e-12)
+    return starts, spans, lengths
+
+
+def _distance_to_outline(point, starts, spans, lengths) -> float:
+    offset = point - starts
+    along = np.clip((offset * spans).sum(axis=1) / lengths, 0.0, 1.0)
+    nearest = starts + spans * along[:, None]
+    return float(np.hypot(nearest[:, 0] - point[0], nearest[:, 1] - point[1]).min())
+
+
+def _outline_deviation(chain: list[list], points) -> float:
+    """Farthest the reduced chain strays from the outline it came from."""
+    starts, spans, lengths = _outline_arrays(points)
     worst = 0.0
     count = len(chain)
     for i in range(count):
@@ -607,13 +682,87 @@ def _outline_deviation(chain: list[list], points) -> float:
         bez = (knot[0], knot[2], following[1], following[0])
         for step in range(1, 6):
             point = _bezier_point(bez, step / 6.0)
-            offset = point - starts
-            along = np.clip((offset * spans).sum(axis=1) / lengths, 0.0, 1.0)
-            nearest = starts + spans * along[:, None]
-            distance = np.hypot(nearest[:, 0] - point[0], nearest[:, 1] - point[1]).min()
+            distance = _distance_to_outline(point, starts, spans, lengths)
             if distance > worst:
-                worst = float(distance)
+                worst = distance
     return worst
+
+
+def _on_chord(start, control, end, slack: float = 0.5) -> bool:
+    """True when ``control`` lies on the line through ``start`` and ``end``.
+
+    A cubic with a control point on its anchor is only a straight line when
+    the other control point is on the chord. If it is off the chord, the
+    segment is a curve with no tangent at that end, which can make
+    Photoshop's stroke join leave a gap at the corner.
+    """
+    if _same(control, start) or _same(control, end):
+        return True
+    return _deviation(control, start, end) <= slack
+
+
+def _rotate_to_smooth(chain: list[list]) -> list[list]:
+    """Start a closed contour at a smooth knot, away from a sharp corner.
+
+    Photoshop can leave a gap in the stroke at the first/last knot of a
+    closed subpath. Starting the contour at a smooth knot hides that seam:
+    the two stroke edges meet along the same tangent, so no wedge is cut out.
+    When the contour has no smooth knot, the least sharp corner is the next
+    best seam.
+    """
+    count = len(chain)
+    if count < 3:
+        return chain
+    smooth = [i for i, knot in enumerate(chain) if _is_smooth(knot[0], knot[1], knot[2])]
+    if smooth:
+        start = smooth[0]
+    else:
+        turns = []
+        for i, knot in enumerate(chain):
+            previous = chain[(i - 1) % count][0]
+            following = chain[(i + 1) % count][0]
+            turns.append(_angle_between(_direction(previous, knot[0]), _direction(knot[0], following)))
+        start = min(range(count), key=lambda i: turns[i])
+    return chain[start:] + chain[:start]
+
+
+def _between(seq, start: int, end: int, count: int) -> list:
+    """Outline samples walked from ``start`` to ``end``, wrapping at ``count``."""
+    run = []
+    index = start
+    while True:
+        run.append(seq[index])
+        if index == end % count:
+            return run
+        index = (index + 1) % count
+
+
+def _polyline_deviation(samples, polyline) -> float:
+    """Largest distance from any of ``samples`` to the ``polyline``."""
+    starts, spans, lengths = _outline_arrays(polyline)
+    worst = 0.0
+    for point in samples:
+        distance = _distance_to_outline(point, starts, spans, lengths)
+        if distance > worst:
+            worst = distance
+    return worst
+
+
+def _corner_deviation(triple: list[list], outline_points) -> float:
+    """Two-way gap between the outline and the two segments meeting at ``triple[1]``."""
+    curve = []
+    for i in range(2):
+        knot = triple[i]
+        following = triple[i + 1]
+        bez = (knot[0], knot[2], following[1], following[0])
+        for step in range(0, 17):
+            curve.append(_bezier_point(bez, step / 16.0))
+    if not curve:
+        return float("inf")
+    return max(
+        _polyline_deviation(curve, outline_points),
+        _polyline_deviation(outline_points, curve),
+    )
 
 
 def _simplify_chain(chain: list[list], tolerance: float) -> list[list]:
@@ -636,10 +785,8 @@ def _simplify_chain(chain: list[list], tolerance: float) -> list[list]:
     allowed = max(1.0, 2.0 * tolerance)
     working = tolerance
     for _attempt in range(3):
-        for sharp in (True, False):
-            candidate = _reduce_chain(points, corners, working, sharp)
-            if candidate is None or len(candidate) >= len(chain):
-                continue
+        candidate = _reduce_chain(points, corners, working, True)
+        if candidate is not None and len(candidate) < len(chain):
             if _outline_deviation(candidate, points) <= allowed:
                 return _drop_redundant_knots(candidate)
         working *= 0.55
@@ -655,7 +802,7 @@ def _is_smooth(anchor, back, forward) -> bool:
         return False
     cross = abs(in_dir[0] * out_dir[1] - in_dir[1] * out_dir[0])
     dot = in_dir[0] * out_dir[0] + in_dir[1] * out_dir[1]
-    return cross <= 1e-6 * max(1.0, len_in * len_out) and dot > 0
+    return cross <= 1e-6 * len_in * len_out and dot > 0
 
 
 def trace_mask(mask: np.ndarray, opts: TraceOptions) -> list[csh.SubPath]:
@@ -684,6 +831,7 @@ def trace_mask(mask: np.ndarray, opts: TraceOptions) -> list[csh.SubPath]:
             chain = _simplify_chain(chain, tolerance)
         if len(chain) < 3:
             continue
+        chain = _rotate_to_smooth(chain)
         knots = [
             csh.Knot(
                 anchor=anchor,

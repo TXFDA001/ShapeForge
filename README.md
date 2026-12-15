@@ -6,7 +6,7 @@ Import an image, look at the preview, click **OK**, and load the `.csh` in Photo
 
 ## Download
 
-Get the ready-to-run Windows app from the [v1.0.0 release](https://github.com/TXFDA001/ShapeForge/releases/latest):
+Get the ready-to-run Windows app from the [v1.0.1 release](https://github.com/TXFDA001/ShapeForge/releases/latest):
 
 1. Download `ShapeForge-Windows.zip`.
 2. Unzip it anywhere.
